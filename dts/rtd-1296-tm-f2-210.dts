@@ -305,6 +305,7 @@
 		compatible = "gpio-leds";
 
 		sata1 {
+			label = "sata1";
 			function = LED_FUNCTION_DISK;
 			function-enumerator = <1>;
 			color = <LED_COLOR_ID_GREEN>;
@@ -315,6 +316,7 @@
 		};
 
 		sata2 {
+			label = "sata2";
 			function = LED_FUNCTION_DISK;
 			function-enumerator = <2>;
 			color = <LED_COLOR_ID_GREEN>;
@@ -325,6 +327,7 @@
 		};
 
 		lan {
+			label = "lan";
 			function = LED_FUNCTION_LAN;
 			function-enumerator = <1>;
 			color = <LED_COLOR_ID_GREEN>;
@@ -332,6 +335,16 @@
 			default-state = "on";
 			linux,default-trigger = "netdev";
 			trigger-sources = <&nic>;
+		};
+
+		alert {
+			label = "alert";
+			function = LED_FUNCTION_FAULT;
+			function-enumerator = <1>;
+			color = <LED_COLOR_ID_RED>;
+			gpios = <&rtk_misc_gpio 22 1 0>;		/* Alert LED, output, default off */
+			default-state = "off";
+			linux,default-trigger = "panic";
 		};
 
 		speaker {
