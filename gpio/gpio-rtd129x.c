@@ -824,6 +824,7 @@ static int rtk_gpio_probe(struct platform_device *pdev)
 	}
 
 	p_rtk_gpio_ctl->chip.label = node->name;
+	p_rtk_gpio_ctl->chip.parent = &pdev->dev;
 	p_rtk_gpio_ctl->chip.request = rtk_gpio_request;
 	p_rtk_gpio_ctl->chip.free = rtk_gpio_free;
 	p_rtk_gpio_ctl->chip.direction_input = rtk_gpio_direction_in;
