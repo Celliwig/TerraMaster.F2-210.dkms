@@ -84,7 +84,6 @@ enum {
 struct rtk_gpio_controller_reggrp {
 	const char	*gpio_ctlrname;						/* GPIO controller name */
 	u32		gpio_ctlrtype;
-	u32		group_index;						/* Index used to identify group */
 	u32		linux_irq_base;
 	void __iomem	*irq_membase;
 	u32		gpio_isr_deassert_int;
@@ -93,7 +92,6 @@ struct rtk_gpio_controller_reggrp {
 	u32		reg_umsk_isr_gpa_off[GPIO_REG_ARRAY_SIZE];
 	u32		reg_umsk_isr_gpda_off[GPIO_REG_ARRAY_SIZE];
 	void __iomem	*gpio_membase;
-//	u32		mem_size;
 	u32		gpio_dir_offsets[GPIO_REG_ARRAY_SIZE];			/* GPIO: direction I/O */
 	u32		gpio_dato_offsets[GPIO_REG_ARRAY_SIZE];			/* GPIO: data out */
 	u32		gpio_dati_offsets[GPIO_REG_ARRAY_SIZE];			/* GPIO: data in */
@@ -106,22 +104,23 @@ struct rtk_gpio_controller_reggrp {
 struct rtk_gpio_controller {
 	struct gpio_chip				chip;
 	struct irq_chip					gp_irq_chip;
+	struct irq_domain				*irq_mux_domain;
+	const struct rtk_gpio_controller_reggrp		*gpio_ctlr_reggrp_cfg;
+
+	void __iomem					*reg_isr;
+	void __iomem					*irq_regs_base;
+	void __iomem					*gpio_regs_base;
+	void __iomem					*reg_deb;
+
 	unsigned int					bank_deassert_irq;
 	unsigned int					bank_assert_irq;
-	struct irq_domain				*irq_mux_domain;
-	spinlock_t					lock;
 	u32						gpio_isr_deassert_int;
 	u32						gpio_isr_assert_int;
 	u64						gpio_isr_deassert_enable_flag[GPIO_REG_ARRAY_SIZE];
 	u64						gpio_isr_assert_enable_flag[GPIO_REG_ARRAY_SIZE];
 	u32						linux_irq_base;
-	const struct rtk_gpio_controller_reggrp		*gpio_ctlr_reggrp;
-	u32						gpio_ctlrtype;
-	u32 						group_index;
-	void __iomem					*reg_isr;
-	void __iomem					*irq_regs_base;
-	void __iomem					*gpio_regs_base;
-	void __iomem					*reg_deb;
+
+	spinlock_t					lock;
 };
 
 
@@ -131,7 +130,6 @@ struct rtk_gpio_controller {
 static const struct rtk_gpio_controller_reggrp rtk_gpio_controller_reggrp_misc = {
 	.gpio_ctlrname = "rtk_misc_gpio",
 	.gpio_ctlrtype = RTK_GPIO_CTLR_MISC,
-	.group_index = 0,
 	/* 160(predefine base)+64(intc_mux) */
 	.linux_irq_base = 224,
 	/* Bit20, de-assert interrupt flag */
@@ -162,7 +160,6 @@ static const struct rtk_gpio_controller_reggrp rtk_gpio_controller_reggrp_misc =
 static const struct rtk_gpio_controller_reggrp rtk_gpio_controller_reggrp_iso = {
 	.gpio_ctlrname = "rtk_iso_gpio",
 	.gpio_ctlrtype = RTK_GPIO_CTLR_ISO,
-	.group_index = 1,
 	/* 160(predefine base)+64(intc_mux)+101(misc_gpio) */
 	.linux_irq_base = 325,
 	/* Bit20, de-assert interrupt flag */

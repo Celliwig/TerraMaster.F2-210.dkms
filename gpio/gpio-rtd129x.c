@@ -59,7 +59,7 @@ static inline void iowrite_reg_bit(void *reg, unsigned char bit, unsigned char v
 
 static u32 gpio_get_reg_offset(const struct rtk_gpio_controller *rtk_gpio_ctlr, u32 reg_type, u32 pin)
 {
-	const struct rtk_gpio_controller_reggrp *rtk_gpio_reggrp_cfg = rtk_gpio_ctlr->gpio_ctlr_reggrp;
+	const struct rtk_gpio_controller_reggrp *rtk_gpio_reggrp_cfg = rtk_gpio_ctlr->gpio_ctlr_reggrp_cfg;
 	u32 reg_index, reg_offset = UNKNOW_OFFSET;
 
 	if ((reg_type == RTK_GPIO_REG_UMSK_ISR_GPA) || (reg_type == RTK_GPIO_REG_UMSK_ISR_GPDA))
@@ -461,10 +461,10 @@ static int __rtk_gpio_set_debounce(struct gpio_chip *chip,
 		debounce = RTK_GPIO_DEBOUNCE_10us;
 	}
 
-	if (rtk_gpio_ctlr->gpio_ctlrtype == RTK_GPIO_CTLR_MISC) {
+	if (rtk_gpio_ctlr->gpio_ctlr_reggrp_cfg->gpio_ctlrtype == RTK_GPIO_CTLR_MISC) {
 		writel((0x8 | debounce) << ((offset >> 4) * 4), ((void *)rtk_gpio_ctlr->reg_deb));
 		return 0;
-	} else if (rtk_gpio_ctlr->gpio_ctlrtype == RTK_GPIO_CTLR_ISO) {
+	} else if (rtk_gpio_ctlr->gpio_ctlr_reggrp_cfg->gpio_ctlrtype == RTK_GPIO_CTLR_ISO) {
 		writel((0x8 | debounce), ((void *)rtk_gpio_ctlr->reg_deb));
 		return 0;
 	}
@@ -686,9 +686,7 @@ static int rtk_gpio_probe(struct platform_device *pdev)
 	struct device_node *node = NULL;
 	void __iomem *irq_regs_base;
 	void __iomem *gpio_regs_base;
-	u32 gpio_numbers;
-	u32 gpio_base;
-//	int i;
+	u32 num_gpios;
 
 	/* Get devicetree data */
 	node = pdev->dev.of_node;
@@ -703,7 +701,7 @@ static int rtk_gpio_probe(struct platform_device *pdev)
 		pr_err("gpio-rtd129x: failed to retrieve controller register group configuration for: %s\n", node->name);
 		return -EINVAL;
 	}
-	pr_info("[%s] initialising GPIO controller\n", rtk_gpio_reggrp_cfg->gpio_ctlrname);
+	pr_info("%s: initialising GPIO controller\n", rtk_gpio_reggrp_cfg->gpio_ctlrname);
 
 	/* Allocate controller structure */
 	rtk_gpio_ctlr = devm_kzalloc(&pdev->dev, sizeof(struct rtk_gpio_controller), GFP_KERNEL);
@@ -714,25 +712,20 @@ static int rtk_gpio_probe(struct platform_device *pdev)
 	/* FixMe: Totally bizarre, clearing memory which is already cleared to the wrong size */
 	//memset(rtk_gpio_ctlr, 0, sizeof(struct rtk_gpio_controller_reggrp));
 
+	/* Save register configuration */
+	rtk_gpio_ctlr->gpio_ctlr_reggrp_cfg = rtk_gpio_reggrp_cfg;
+
 	/* Get GPIO controller range */
-	/* FixMe: can't this be set in the register group config */
-	if (of_property_read_u32_array(node, "Realtek,gpio_numbers",
-		&gpio_numbers, 1)) {
-		pr_err("%s: Don't know GPIO range.\n", rtk_gpio_reggrp_cfg->gpio_ctlrname);
-		return -EINVAL;
-	}
-	/* FixMe: depricated, GPIO base shouldn't be hard wired */
-	if (of_property_read_u32_index(node, "Realtek,gpio_base",
-		0, &gpio_base)) {
-		pr_err("%s: Don't know GPIO base.\n", rtk_gpio_reggrp_cfg->gpio_ctlrname);
+	if (of_property_read_u32_array(node, "Realtek,gpio_numbers", &num_gpios, 1)) {
+		pr_err("%s: can't find GPIO range.\n", rtk_gpio_reggrp_cfg->gpio_ctlrname);
 		return -EINVAL;
 	}
 
 	/* Configure GPIO controller */
-	rtk_gpio_ctlr->chip.base		= gpio_base;
+	rtk_gpio_ctlr->chip.base		= -1;
 	rtk_gpio_ctlr->chip.label		= rtk_gpio_reggrp_cfg->gpio_ctlrname;
-	rtk_gpio_ctlr->chip.ngpio		= gpio_numbers;
-	rtk_gpio_ctlr->chip.of_gpio_n_cells	= 3;				/* Must match #gpio-cells = <> in DTB */
+	rtk_gpio_ctlr->chip.ngpio		= num_gpios;
+	rtk_gpio_ctlr->chip.of_gpio_n_cells	= 3;					/* Must match #gpio-cells = <> in DTB */
 	rtk_gpio_ctlr->chip.parent		= &pdev->dev;
 	/* GPIO functions */
 	rtk_gpio_ctlr->chip.direction_input	= rtk_gpio_direction_in;
@@ -752,13 +745,13 @@ static int rtk_gpio_probe(struct platform_device *pdev)
 	/* Get GPIO IRQ controller base address */
 	irq_regs_base = of_iomap(node, 0);
 	if (!irq_regs_base) {
-		pr_err("%s: unable to map irq_regs_base registers\n", rtk_gpio_reggrp_cfg->gpio_ctlrname);
+		pr_err("%s: unable to map IRQ registers base\n", rtk_gpio_reggrp_cfg->gpio_ctlrname);
 		return -EINVAL;
 	}
 	/* Get GPIO controller base address */
 	gpio_regs_base = of_iomap(node, 1);
 	if (!gpio_regs_base) {
-		pr_err("%s: unable to map gpio_regs_base registers\n", rtk_gpio_reggrp_cfg->gpio_ctlrname);
+		pr_err("%s: unable to map GPIO registers base\n", rtk_gpio_reggrp_cfg->gpio_ctlrname);
 		return -EINVAL;
 	}
 
@@ -767,10 +760,6 @@ static int rtk_gpio_probe(struct platform_device *pdev)
 	rtk_gpio_ctlr->gpio_isr_assert_int	= rtk_gpio_reggrp_cfg->gpio_isr_assert_int;
 	rtk_gpio_ctlr->linux_irq_base		= rtk_gpio_reggrp_cfg->linux_irq_base;
 
-
-	rtk_gpio_ctlr->gpio_ctlr_reggrp		= rtk_gpio_reggrp_cfg;
-	rtk_gpio_ctlr->gpio_ctlrtype		= rtk_gpio_reggrp_cfg->gpio_ctlrtype;
-	rtk_gpio_ctlr->group_index		= rtk_gpio_reggrp_cfg->group_index;
 	rtk_gpio_ctlr->irq_regs_base		= (void __iomem *) irq_regs_base;
 	rtk_gpio_ctlr->gpio_regs_base		= (void __iomem *) gpio_regs_base;
 	rtk_gpio_ctlr->reg_isr			= (void __iomem *) irq_regs_base + rtk_gpio_reggrp_cfg->reg_isr_off;
