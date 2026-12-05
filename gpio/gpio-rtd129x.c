@@ -9,7 +9,8 @@
  * option) any later version.
  *
  * Updated 2026 - Celliwig <celliwig@nym.hush.com>
- * Fix set_default_gpio / power management
+ *
+ * FixMe: set_default_gpio / power management
  */
 
 #include <linux/gpio.h>
@@ -30,132 +31,25 @@
 #include <linux/pinctrl/consumer.h>
 #include <linux/irqchip.h>
 
-#ifdef CONFIG_RTK_XEN_SUPPORT
-#include <xen/xen.h>
-#endif
+//#ifdef CONFIG_RTK_XEN_SUPPORT
+//#include <xen/xen.h>
+//#endif
 
 #include "gpio-rtd129x.h"
 
-#define DEV_NAME		"RTK_GPIO_CTRL"
+#define gpiochip2rtkcntlr(chip)		container_of(chip, struct rtk_gpio_controller, chip)
 
-#define GPIO_REG_OFST(id)       (id >> 5) // (id/32)
+
+// Misc functions
+////////////////////////////////////////////////////////////////////////////////
+#define GPIO_REG_OFST(id)       (id >> 5)	// id / 32
 #define GPIO_REG_BIT(id)        (id & 0x1F)	// id % 32
 #define GPIO_INT_REG_OFST(id)   (id/31)
 #define GPIO_INT_REG_BIT(id)    ((id%31)+1)
 
-/* intc mux tempary define the first irq number in this mux is 160 */
-static const struct rtk_gpio_groups rtk_gpio_grps_array[] = {
-	{
-		.group_name = "rtk_misc_gpio",
-		.group_index = 0,
-		/*160(predefine base)+64(intc_mux)*/
-		.linux_irq_base = 224,
-		/*Bit20, de-assert interrupt flag*/
-		.gpio_isr_deassert_int = 0x00100000,
-		/*Bit19, assert interrupt flag*/
-		.gpio_isr_assert_int = 0x00080000,
-		/*MIS_ISR*/
-		.reg_isr_off = 0xc,
-		/* MIS_UMSK_ISR_GP0A, UMSK_ISR_GP1A, UMSK_ISR_GP2A, UMSK_ISR_GP3A */
-		.reg_umsk_isr_gpa_off = {0x40, 0x44, 0xa4, 0xb8},
-		/* MIS_UMSK_ISR_GP0DA, UMSK_ISR_GP1DA, UMSK_ISR_GP2DA, UMSK_ISR_GP3DA*/
-		.reg_umsk_isr_gpda_off = {0x54, 0x58, 0xa8, 0xbc},
-		/* MIS_GP0DIR, GP1DIR, GP2DIR, GP3DIR */
-		.reg_dir_off = {0x00, 0x04, 0x08, 0x0c},
-		/* MIS_GP0DATO, GP1DATO, GP2DATO, GP3DATO */
-		.reg_dato_off = {0x10, 0x14, 0x18, 0x1c},
-		/* MIS_GP0DATI, GP1DATI, GP2DATI, GP3DATI */
-		.reg_dati_off = {0x20, 0x24, 0x28, 0x2c},
-		/* MIS_GP0IE, GP1IE, GP2IE, GP3IE */
-		.reg_ie_off = {0x30, 0x34, 0x38, 0x3c},
-		/* MIS_GP0DP, GP1DP, GP2DP, GP3DP */
-		.reg_dp_off = {0x40, 0x44, 0x48, 0x4c},
-		/*MIS_GPDEB*/
-		.reg_deb_off = 0x50,
-	},
-	{
-		.group_name = "rtk_iso_gpio",
-		.group_index = 1,
-		/*160(predefine base)+64(intc_mux)+101(misc_gpio)*/
-		.linux_irq_base = 325,
-		/*Bit20, de-assert interrupt flag*/
-		.gpio_isr_deassert_int = 0x00100000,
-		/*Bit19, assert interrupt flag*/
-		.gpio_isr_assert_int = 0x00080000,
-		/*ISO_ISR*/
-		.reg_isr_off = 0x0,
-		/* ISO_UMSK_ISR_GPA0, UMSK_ISR_GPA1 */
-		.reg_umsk_isr_gpa_off = {0x08, 0xe0},
-		/* ISO_UMSK_ISR_GPDA0, UMSK_ISR_GPDA1 */
-		.reg_umsk_isr_gpda_off = {0x0c, 0xe4},
-		/* ISO_GPDIR, GPDIR_1 */
-		.reg_dir_off = {0x00, 0x18},
-		/* ISO_GPDATO, GPDATO_1 */
-		.reg_dato_off = {0x04, 0x1c},
-		/* ISO_GPDATI, GPDATI_1 */
-		.reg_dati_off = {0x08, 0x20},
-		/* ISO_GPIE, GPIE_1 */
-		.reg_ie_off = {0x0c, 0x24},
-		/* ISO_GPDP, GPDP_1 */
-		.reg_dp_off = {0x10, 0x28},
-		/*ISO_GPDEB*/
-		.reg_deb_off = 0x14,
-	}
-};
+#define ioread_reg_bit(reg, bits)    ((readl(reg) >> (bits)) & 0x1)
 
-static const u32 rtk_gpio_ngroups = ARRAY_SIZE(rtk_gpio_grps_array);
-
-static u32 gpio_get_reg_offset(u32 group_index, u32 reg_type, u32 pin)
-{
-	u32 reg_index, reg_offset = UNKNOW_OFFSET;
-	const struct rtk_gpio_groups *p_rtk_gpio_grp = NULL;
-
-	if ((reg_type == GP_REG_UMSK_ISR_GPA) ||
-		(reg_type == GP_REG_UMSK_ISR_GPDA))
-		reg_index = GPIO_INT_REG_OFST(pin);
-	else
-		reg_index = GPIO_REG_OFST(pin);
-
-	if (reg_index >= GPIO_REG_ARRAY_SIZE)
-		return reg_offset;
-
-	if (group_index < rtk_gpio_ngroups)
-		p_rtk_gpio_grp = &rtk_gpio_grps_array[group_index];
-
-	if (!p_rtk_gpio_grp)
-		return reg_offset;
-
-	switch (reg_type) {
-	case GP_REG_UMSK_ISR_GPA:
-		reg_offset = p_rtk_gpio_grp->reg_umsk_isr_gpa_off[reg_index];
-		break;
-	case GP_REG_UMSK_ISR_GPDA:
-		reg_offset = p_rtk_gpio_grp->reg_umsk_isr_gpda_off[reg_index];
-		break;
-	case GP_REG_DIR:
-		reg_offset = p_rtk_gpio_grp->reg_dir_off[reg_index];
-		break;
-	case GP_REG_DATO:
-		reg_offset = p_rtk_gpio_grp->reg_dato_off[reg_index];
-		break;
-	case GP_REG_DATI:
-		reg_offset = p_rtk_gpio_grp->reg_dati_off[reg_index];
-		break;
-	case GP_REG_IE:
-		reg_offset = p_rtk_gpio_grp->reg_ie_off[reg_index];
-		break;
-	case GP_REG_DP:
-		reg_offset = p_rtk_gpio_grp->reg_dp_off[reg_index];
-		break;
-	default:
-		RTK_GPIO_DBG("[%s] Unknow type", __func__);
-	}
-
-	return reg_offset;
-}
-
-static inline void iowrite_reg_bit(void *reg,
-				unsigned char bit, unsigned char val)
+static inline void iowrite_reg_bit(void *reg, unsigned char bit, unsigned char val)
 {
 	if (val)
 		writel(readl(reg) | (0x1 << bit), reg);
@@ -163,245 +57,267 @@ static inline void iowrite_reg_bit(void *reg,
 		writel(readl(reg) & ~(0x1 << bit), reg);
 }
 
-#define ioread_reg_bit(reg, bits)    ((readl(reg) >> (bits)) & 0x1)
-#define chip2controller(chip)	\
-	container_of(chip, struct rtk_gpio_controller, chip)
+static u32 gpio_get_reg_offset(const struct rtk_gpio_controller *rtk_gpio_ctlr, u32 reg_type, u32 pin)
+{
+	const struct rtk_gpio_controller_reggrp *rtk_gpio_reggrp_cfg = rtk_gpio_ctlr->gpio_ctlr_reggrp;
+	u32 reg_index, reg_offset = UNKNOW_OFFSET;
 
-static int gpio_chk_irq_enable(struct rtk_gpio_controller *p_rtk_gpio_ctl, u32 irq)
+	if ((reg_type == RTK_GPIO_REG_UMSK_ISR_GPA) || (reg_type == RTK_GPIO_REG_UMSK_ISR_GPDA))
+		reg_index = GPIO_INT_REG_OFST(pin);
+	else
+		reg_index = GPIO_REG_OFST(pin);
+
+	if (reg_index >= GPIO_REG_ARRAY_SIZE)
+		return reg_offset;
+
+	if (!rtk_gpio_reggrp_cfg)
+		return reg_offset;
+
+	switch (reg_type) {
+	case RTK_GPIO_REG_UMSK_ISR_GPA:
+		reg_offset = rtk_gpio_reggrp_cfg->reg_umsk_isr_gpa_off[reg_index];
+		break;
+	case RTK_GPIO_REG_UMSK_ISR_GPDA:
+		reg_offset = rtk_gpio_reggrp_cfg->reg_umsk_isr_gpda_off[reg_index];
+		break;
+	case RTK_GPIO_REG_DIR:
+		reg_offset = rtk_gpio_reggrp_cfg->gpio_dir_offsets[reg_index];
+		break;
+	case RTK_GPIO_REG_DATO:
+		reg_offset = rtk_gpio_reggrp_cfg->gpio_dato_offsets[reg_index];
+		break;
+	case RTK_GPIO_REG_DATI:
+		reg_offset = rtk_gpio_reggrp_cfg->gpio_dati_offsets[reg_index];
+		break;
+	case RTK_GPIO_REG_IE:
+		reg_offset = rtk_gpio_reggrp_cfg->gpio_ie_offsets[reg_index];
+		break;
+	case RTK_GPIO_REG_DP:
+		reg_offset = rtk_gpio_reggrp_cfg->gpio_dp_offsets[reg_index];
+		break;
+	default:
+		RTK_GPIO_DBG("%s: %s: Unknown register type: [%u]", rtk_gpio_reggrp_cfg->gpio_ctlrname, __func__, reg_type);
+	}
+
+	return reg_offset;
+}
+
+
+// IRQ functions
+////////////////////////////////////////////////////////////////////////////////
+static int gpio_irq_check_enabled(struct rtk_gpio_controller *rtk_gpio_ctlr, u32 irq)
 {
 	u32 ie_offset;
 
-	RTK_GPIO_DBG("[%s] irq(%u)", __func__, irq);
-	ie_offset = gpio_get_reg_offset(p_rtk_gpio_ctl->group_index,
-					GP_REG_IE, irq);
+	RTK_GPIO_DBG("%s: %s: irq(%u)", rtk_gpio_ctlr->chip->label, __func__, irq);
 
-	return ioread_reg_bit(((void *)(p_rtk_gpio_ctl->gpio_regs_base)
-					+ ie_offset), GPIO_REG_BIT(irq));
+	ie_offset = gpio_get_reg_offset(rtk_gpio_ctlr, RTK_GPIO_REG_IE, irq);
+	return ioread_reg_bit(((void *)(rtk_gpio_ctlr->gpio_regs_base) + ie_offset), GPIO_REG_BIT(irq));
 }
 
 static void gpio_irq_disable(struct irq_data *d)
 {
 	u32 ie_offset;
-	struct rtk_gpio_controller *p_rtk_gpio_ctl =
-			(struct rtk_gpio_controller *)(d->chip_data);
+	struct rtk_gpio_controller *rtk_gpio_ctlr = (struct rtk_gpio_controller *)(d->chip_data);
 
-	RTK_GPIO_DBG("[%s] d->hwirq(%lu)", __func__, d->hwirq);
+	RTK_GPIO_DBG("%s: %s: d->hwirq(%lu)", rtk_gpio_ctlr->chip->label, __func__, d->hwirq);
 
-	ie_offset = gpio_get_reg_offset(p_rtk_gpio_ctl->group_index,
-					GP_REG_IE, d->hwirq);
-
-	iowrite_reg_bit(((void *)p_rtk_gpio_ctl->gpio_regs_base +
-					ie_offset), GPIO_REG_BIT(d->hwirq), 0);
+	ie_offset = gpio_get_reg_offset(rtk_gpio_ctlr, RTK_GPIO_REG_IE, d->hwirq);
+	iowrite_reg_bit(((void *)rtk_gpio_ctlr->gpio_regs_base + ie_offset), GPIO_REG_BIT(d->hwirq), 0);
 }
 
 static void gpio_irq_enable(struct irq_data *d)
 {
-	struct rtk_gpio_controller *p_rtk_gpio_ctl =
-				(struct rtk_gpio_controller *)(d->chip_data);
+	struct rtk_gpio_controller *rtk_gpio_ctlr = (struct rtk_gpio_controller *)(d->chip_data);
 	unsigned long irq_flag;
 	u32 gpa_offset, gpada_offset, ie_offset, gpio_int_flag;
 
-	RTK_GPIO_DBG("[%s] irq number(%u), hwirq(%lu), group(%s)",
-			__func__, d->irq, d->hwirq, d->domain->name);
+	RTK_GPIO_DBG("%s: %s: irq number(%u), hwirq(%lu), group(%s)",
+				rtk_gpio_ctlr->chip.label, __func__, d->irq, d->hwirq, d->domain->name);
 
-	spin_lock_irqsave(&p_rtk_gpio_ctl->lock, irq_flag);
+	spin_lock_irqsave(&rtk_gpio_ctlr->lock, irq_flag);
 	gpio_int_flag = 0x1 << GPIO_INT_REG_BIT(d->hwirq);
 
-	gpa_offset = gpio_get_reg_offset(p_rtk_gpio_ctl->group_index,
-					GP_REG_UMSK_ISR_GPA, d->hwirq);
-	gpada_offset = gpio_get_reg_offset(p_rtk_gpio_ctl->group_index,
-					GP_REG_UMSK_ISR_GPDA, d->hwirq);
-	ie_offset = gpio_get_reg_offset(p_rtk_gpio_ctl->group_index,
-					GP_REG_IE, d->hwirq);
+	gpa_offset = gpio_get_reg_offset(rtk_gpio_ctlr, RTK_GPIO_REG_UMSK_ISR_GPA, d->hwirq);
+	gpada_offset = gpio_get_reg_offset(rtk_gpio_ctlr, RTK_GPIO_REG_UMSK_ISR_GPDA, d->hwirq);
+	ie_offset = gpio_get_reg_offset(rtk_gpio_ctlr, RTK_GPIO_REG_IE, d->hwirq);
 
 	if ((gpa_offset != UNKNOW_OFFSET) && (gpada_offset != UNKNOW_OFFSET)
-		&& (ie_offset != UNKNOW_OFFSET)) {
-		/*Clear assert interrupt flag*/
-		if (readl(p_rtk_gpio_ctl->irq_regs_base+gpa_offset)
-			& gpio_int_flag) {
-			RTK_GPIO_DBG("[%s] Wrte Reg(0x%08llx) Val(0x%08x)",
-				__func__,
-				(u64)(p_rtk_gpio_ctl->irq_regs_base+gpa_offset),
-				gpio_int_flag);
-			writel(gpio_int_flag,
-				p_rtk_gpio_ctl->irq_regs_base + gpa_offset);
+						&& (ie_offset != UNKNOW_OFFSET)) {
+		/* Clear assert interrupt flag */
+		if (readl(rtk_gpio_ctlr->irq_regs_base + gpa_offset) & gpio_int_flag) {
+			RTK_GPIO_DBG("%s: %s: write reg: 0x%08llx	val: 0x%08x",
+						rtk_gpio_ctlr->chip.label, __func__,
+						(u64) (rtk_gpio_ctlr->irq_regs_base + gpa_offset),
+						gpio_int_flag);
+			writel(gpio_int_flag, rtk_gpio_ctlr->irq_regs_base + gpa_offset);
 		}
 
-		/*Clear de-assert interrupt flag*/
-		if (readl(p_rtk_gpio_ctl->irq_regs_base+gpada_offset)
-			& gpio_int_flag) {
-			RTK_GPIO_DBG("[%s] Wrte Reg(0x%08llx) Val(0x%08x)",
-				__func__,
-				(u64)(p_rtk_gpio_ctl->irq_regs_base+gpada_offset),
-				gpio_int_flag);
-			writel(gpio_int_flag,
-				p_rtk_gpio_ctl->irq_regs_base + gpada_offset);
+		/* Clear de-assert interrupt flag */
+		if (readl(rtk_gpio_ctlr->irq_regs_base + gpada_offset) & gpio_int_flag) {
+			RTK_GPIO_DBG("%s: %s: write reg: 0x%08llx	val: 0x%08x",
+						rtk_gpio_ctlr->chip.label, __func__,
+						(u64) (rtk_gpio_ctlr->irq_regs_base + gpada_offset),
+						gpio_int_flag);
+			writel(gpio_int_flag, rtk_gpio_ctlr->irq_regs_base + gpada_offset);
 		}
 
-		/*Enable interrupt*/
-		iowrite_reg_bit(((void *)p_rtk_gpio_ctl->gpio_regs_base
-				+ie_offset), GPIO_REG_BIT(d->hwirq), 1);
-		RTK_GPIO_DBG("[%s] Reg_ie[0x%08llx]= 0x%08x", __func__,
-			  (u64)(p_rtk_gpio_ctl->gpio_regs_base+ie_offset),
-			  readl(p_rtk_gpio_ctl->gpio_regs_base+ie_offset));
+		/* Enable interrupt */
+		iowrite_reg_bit(((void *) rtk_gpio_ctlr->gpio_regs_base + ie_offset), GPIO_REG_BIT(d->hwirq), 1);
+		RTK_GPIO_DBG("%s: %s: reg IE: 0x%08llx := 0x%08x",
+						rtk_gpio_ctlr->chip.label, __func__,
+						(u64)(rtk_gpio_ctlr->gpio_regs_base + ie_offset),
+						readl(rtk_gpio_ctlr->gpio_regs_base + ie_offset));
 	}
-	spin_unlock_irqrestore(&p_rtk_gpio_ctl->lock, irq_flag);
-
+	spin_unlock_irqrestore(&rtk_gpio_ctlr->lock, irq_flag);
 }
 
 static int gpio_irq_type(struct irq_data *d, unsigned int trigger)
 {
-	u32 dp_offset;
-
-	struct rtk_gpio_controller *p_rtk_gpio_ctl =
-		(struct rtk_gpio_controller *)(d->chip_data);
-
-	dp_offset = gpio_get_reg_offset(p_rtk_gpio_ctl->group_index,
-					GP_REG_DP, d->hwirq);
+	struct rtk_gpio_controller *rtk_gpio_ctlr = (struct rtk_gpio_controller *)(d->chip_data);
+	u32 dp_offset = gpio_get_reg_offset(rtk_gpio_ctlr, RTK_GPIO_REG_DP, d->hwirq);
 
 	switch (trigger) {
 	case IRQ_TYPE_EDGE_RISING:
 	case IRQ_TYPE_LEVEL_HIGH:
-		RTK_GPIO_DBG("[%s] Pin(%lu) IRQ_TYPE_EDGE_RISING",
-				__func__, d->hwirq);
-		iowrite_reg_bit(((void *)p_rtk_gpio_ctl->gpio_regs_base
-				+ dp_offset), GPIO_REG_BIT(d->hwirq), 1);
-		clear_bit(GPIO_REG_BIT(d->hwirq), (unsigned long *)&p_rtk_gpio_ctl->gpio_isr_deassert_enable_flag[GPIO_REG_OFST(d->hwirq)]);
-		set_bit(GPIO_REG_BIT(d->hwirq), (unsigned long *)&p_rtk_gpio_ctl->gpio_isr_assert_enable_flag[GPIO_REG_OFST(d->hwirq)]);
+		RTK_GPIO_DBG("%s: %s: Pin(%lu) IRQ_TYPE_EDGE_RISING", rtk_gpio_ctlr->chip.label, __func__, d->hwirq);
+
+		iowrite_reg_bit(((void *) rtk_gpio_ctlr->gpio_regs_base + dp_offset), GPIO_REG_BIT(d->hwirq), 1);
+		clear_bit(GPIO_REG_BIT(d->hwirq), (unsigned long *) &rtk_gpio_ctlr->gpio_isr_deassert_enable_flag[GPIO_REG_OFST(d->hwirq)]);
+		set_bit(GPIO_REG_BIT(d->hwirq), (unsigned long *) &rtk_gpio_ctlr->gpio_isr_assert_enable_flag[GPIO_REG_OFST(d->hwirq)]);
 		break;
 
 	case IRQ_TYPE_EDGE_FALLING:
 	case IRQ_TYPE_LEVEL_LOW:
-		RTK_GPIO_DBG("[%s] Pin(%lu) IRQ_TYPE_EDGE_FALLING", __func__, d->hwirq);
-		iowrite_reg_bit(((void *)p_rtk_gpio_ctl->gpio_regs_base + dp_offset), GPIO_REG_BIT(d->hwirq), 0);
-		clear_bit(GPIO_REG_BIT(d->hwirq), (unsigned long *)&p_rtk_gpio_ctl->gpio_isr_deassert_enable_flag[GPIO_REG_OFST(d->hwirq)]);
-		set_bit(GPIO_REG_BIT(d->hwirq), (unsigned long *)&p_rtk_gpio_ctl->gpio_isr_assert_enable_flag[GPIO_REG_OFST(d->hwirq)]);
+		RTK_GPIO_DBG("%s: %s: Pin(%lu) IRQ_TYPE_EDGE_FALLING", rtk_gpio_ctlr->chip.label, __func__, d->hwirq);
+		iowrite_reg_bit(((void *) rtk_gpio_ctlr->gpio_regs_base + dp_offset), GPIO_REG_BIT(d->hwirq), 0);
+		clear_bit(GPIO_REG_BIT(d->hwirq), (unsigned long *) &rtk_gpio_ctlr->gpio_isr_deassert_enable_flag[GPIO_REG_OFST(d->hwirq)]);
+		set_bit(GPIO_REG_BIT(d->hwirq), (unsigned long *) &rtk_gpio_ctlr->gpio_isr_assert_enable_flag[GPIO_REG_OFST(d->hwirq)]);
 		break;
 
 	case IRQ_TYPE_EDGE_BOTH:
 	case IRQ_TYPE_NONE:
 	default:
-		RTK_GPIO_DBG("[%s] Pin(%lu) trigger(%u)", __func__, d->hwirq, trigger);
-		iowrite_reg_bit(((void *)p_rtk_gpio_ctl->gpio_regs_base + dp_offset), GPIO_REG_BIT(d->hwirq), 1);
-		set_bit(GPIO_REG_BIT(d->hwirq), (unsigned long *)&p_rtk_gpio_ctl->gpio_isr_deassert_enable_flag[GPIO_REG_OFST(d->hwirq)]);
-		set_bit(GPIO_REG_BIT(d->hwirq),
-			(unsigned long *)&p_rtk_gpio_ctl->gpio_isr_assert_enable_flag[GPIO_REG_OFST(d->hwirq)]);
+		RTK_GPIO_DBG("%s: %s: Pin(%lu) trigger(%u)", rtk_gpio_ctlr->chip.label, __func__, d->hwirq, trigger);
+		iowrite_reg_bit(((void *) rtk_gpio_ctlr->gpio_regs_base + dp_offset), GPIO_REG_BIT(d->hwirq), 1);
+		set_bit(GPIO_REG_BIT(d->hwirq), (unsigned long *) &rtk_gpio_ctlr->gpio_isr_deassert_enable_flag[GPIO_REG_OFST(d->hwirq)]);
+		set_bit(GPIO_REG_BIT(d->hwirq), (unsigned long *) &rtk_gpio_ctlr->gpio_isr_assert_enable_flag[GPIO_REG_OFST(d->hwirq)]);
 		break;
-
 	}
 
 	return 0;
-
 }
 
 static void gpio_irq_handler(struct irq_desc *desc)
 {
-	struct rtk_gpio_controller *p_rtk_gpio_ctl;
+	struct rtk_gpio_controller *rtk_gpio_ctlr;
 	u32 gpada_offset, gpa_offset;
 	u32 gpioNr, i;
 	u32 event, status;
 	u32 hw_irq = 12345678, linux_irq;
 	u32 irq_had_fired = 0;
 
-	RTK_GPIO_DBG("[%s]", __func__);
+	/* rtk_gpio_controller for MISC or ISO */
+	rtk_gpio_ctlr = (struct rtk_gpio_controller *)irq_desc_get_handler_data(desc);
 
-	p_rtk_gpio_ctl = (struct rtk_gpio_controller *)irq_desc_get_handler_data(desc);	/*rtk_gpio_controller for MISC or ISO*/
+	RTK_GPIO_DBG("%s: %s", rtk_gpio_ctlr->chip.label, __func__);
 
 	/* Get interrupt status */
-	event = readl(p_rtk_gpio_ctl->reg_isr) & (p_rtk_gpio_ctl->gpio_isr_deassert_int | p_rtk_gpio_ctl->gpio_isr_assert_int);
-	RTK_GPIO_DBG("[%s] event(0x%08x)", __func__, event);
+	event = readl(rtk_gpio_ctlr->reg_isr) & (rtk_gpio_ctlr->gpio_isr_deassert_int | rtk_gpio_ctlr->gpio_isr_assert_int);
+	RTK_GPIO_DBG("%s: %s: event(0x%08x)", rtk_gpio_ctlr->chip.label, __func__, event);
 	if (event == 0)
 		return;
 
 	/* Handle gpio deassert */
-	if (event & (p_rtk_gpio_ctl->gpio_isr_deassert_int)) {
+	if (event & (rtk_gpio_ctlr->gpio_isr_deassert_int)) {
 		gpioNr = 0;
-		RTK_GPIO_DBG("[%s] de-assert interrupt", __func__);
-		while (gpioNr < (p_rtk_gpio_ctl->chip.ngpio)) {
-			gpada_offset = gpio_get_reg_offset(p_rtk_gpio_ctl->group_index, GP_REG_UMSK_ISR_GPDA, gpioNr);
+		RTK_GPIO_DBG("%s: %s: de-assert interrupt", rtk_gpio_ctlr->chip.label, __func__);
+		while (gpioNr < (rtk_gpio_ctlr->chip.ngpio)) {
+			gpada_offset = gpio_get_reg_offset(rtk_gpio_ctlr, RTK_GPIO_REG_UMSK_ISR_GPDA, gpioNr);
 
-			status = readl(p_rtk_gpio_ctl->irq_regs_base + gpada_offset) >> 1;	/*get regs_umsk_isr_gpda0 or regs_umsk_isr_gpda1*/
-			writel(status << 1, p_rtk_gpio_ctl->irq_regs_base + gpada_offset);
+			/* Get regs_umsk_isr_gpda0 or regs_umsk_isr_gpda1 */
+			status = readl(rtk_gpio_ctlr->irq_regs_base + gpada_offset) >> 1;
+			writel(status << 1, rtk_gpio_ctlr->irq_regs_base + gpada_offset);
 
 			i = gpioNr;
-			while (status && i < (p_rtk_gpio_ctl->chip.ngpio)) {	/*i<MISC gpio number(60) or ISO gpio number(20)*/
+			while (status && i < (rtk_gpio_ctlr->chip.ngpio)) {	/*i<MISC gpio number(60) or ISO gpio number(20)*/
 				/*printk("status = %08x\n", status);*/
-				if ((status & 0x1) && gpio_chk_irq_enable(p_rtk_gpio_ctl, i)) {
+				if ((status & 0x1) && gpio_irq_check_enabled(rtk_gpio_ctlr, i)) {
 					hw_irq = i;
-					linux_irq = irq_find_mapping(p_rtk_gpio_ctl->irq_mux_domain, hw_irq);
+					linux_irq = irq_find_mapping(rtk_gpio_ctlr->irq_mux_domain, hw_irq);
 					if (linux_irq) {
-						RTK_GPIO_DBG("[%s] line: %d", __func__, __LINE__);
-						RTK_GPIO_DBG("hw_irq = %d,  deassertflg[0x%08llx] = %x", hw_irq, (u64)(&p_rtk_gpio_ctl->gpio_isr_deassert_enable_flag[GPIO_REG_OFST(hw_irq)]), p_rtk_gpio_ctl->gpio_isr_deassert_enable_flag[GPIO_REG_OFST(hw_irq)]);
-						if ((1<<GPIO_REG_BIT(hw_irq)) & (p_rtk_gpio_ctl->gpio_isr_deassert_enable_flag[GPIO_REG_OFST(hw_irq)])) {
+						RTK_GPIO_DBG("%s: %s: line: %d", rtk_gpio_ctlr->chip.label,, __func__, __LINE__);
+						RTK_GPIO_DBG("hw_irq = %d,  deassertflg[0x%08llx] = %x", hw_irq, (u64)(&rtk_gpio_ctlr->gpio_isr_deassert_enable_flag[GPIO_REG_OFST(hw_irq)]), rtk_gpio_ctlr->gpio_isr_deassert_enable_flag[GPIO_REG_OFST(hw_irq)]);
+						if ((1<<GPIO_REG_BIT(hw_irq)) & (rtk_gpio_ctlr->gpio_isr_deassert_enable_flag[GPIO_REG_OFST(hw_irq)])) {
 							generic_handle_irq(linux_irq);
 							irq_had_fired++;
 						}
 					} else {
-						pr_err("%s can not specified linux irq number for hwirq=%d .", __func__, hw_irq);
+						pr_err("%s: %s: can not specified linux irq number for hwirq=%d .", 
+								rtk_gpio_ctlr->chip.label, __func__, hw_irq);
 					}
 				}
 				i++;
 				status >>= 1;
-				RTK_GPIO_DBG("[%s] line: %d", __func__, __LINE__);
+				RTK_GPIO_DBG("%s: %s: line: %d", rtk_gpio_ctlr->chip.label, __func__, __LINE__);
 			}
 
 			gpioNr += 31;
-			RTK_GPIO_DBG("[%s] line: %d", __func__, __LINE__);
+			RTK_GPIO_DBG("%s: %s: line: %d", rtk_gpio_ctlr->chip.label, __func__, __LINE__);
 		}
 
 	}
 
-	RTK_GPIO_DBG("[%s] line: %d", __func__, __LINE__);
+	RTK_GPIO_DBG("%s: %s: line: %d", rtk_gpio_ctlr->chip.label, __func__, __LINE__);
 
 	/* Handle gpio assert */
-	if (event & (p_rtk_gpio_ctl->gpio_isr_assert_int)) {
+	if (event & (rtk_gpio_ctlr->gpio_isr_assert_int)) {
 		gpioNr = 0;
-		RTK_GPIO_DBG("[%s] assert interrupt", __func__);
-		while (gpioNr < (p_rtk_gpio_ctl->chip.ngpio)) {
-			gpa_offset = gpio_get_reg_offset(p_rtk_gpio_ctl->group_index, GP_REG_UMSK_ISR_GPA, gpioNr);
+		RTK_GPIO_DBG("%s: %s: assert interrupt", rtk_gpio_ctlr->chip.label, __func__);
+		while (gpioNr < (rtk_gpio_ctlr->chip.ngpio)) {
+			gpa_offset = gpio_get_reg_offset(rtk_gpio_ctlr, RTK_GPIO_REG_UMSK_ISR_GPA, gpioNr);
 
-			status = readl(p_rtk_gpio_ctl->irq_regs_base + gpa_offset) >> 1;
-			writel(status << 1, p_rtk_gpio_ctl->irq_regs_base + gpa_offset);
+			status = readl(rtk_gpio_ctlr->irq_regs_base + gpa_offset) >> 1;
+			writel(status << 1, rtk_gpio_ctlr->irq_regs_base + gpa_offset);
 
 			i = gpioNr;
-			while (status && i < (p_rtk_gpio_ctl->chip.ngpio)) {
-				if ((status & 0x1) && gpio_chk_irq_enable(p_rtk_gpio_ctl, i)) {
+			while (status && i < (rtk_gpio_ctlr->chip.ngpio)) {
+				if ((status & 0x1) && gpio_irq_check_enabled(rtk_gpio_ctlr, i)) {
 					hw_irq = i;
-					linux_irq = irq_find_mapping(p_rtk_gpio_ctl->irq_mux_domain, hw_irq);
+					linux_irq = irq_find_mapping(rtk_gpio_ctlr->irq_mux_domain, hw_irq);
 					if (linux_irq) {
-						RTK_GPIO_DBG("[%s] line: %d", __func__, __LINE__);
-						RTK_GPIO_DBG("hw_irq = %d,  assertflg[0x%08llx] = %x", hw_irq, (u64)(&p_rtk_gpio_ctl->gpio_isr_assert_enable_flag[GPIO_REG_OFST(hw_irq)]), p_rtk_gpio_ctl->gpio_isr_assert_enable_flag[GPIO_REG_OFST(hw_irq)]);
-						if ((1<<GPIO_REG_BIT(hw_irq)) & (p_rtk_gpio_ctl->gpio_isr_assert_enable_flag[GPIO_REG_OFST(hw_irq)])) {
-							RTK_GPIO_DBG("[%s]%s  line: %d", __FILE__, __func__, __LINE__);
+						RTK_GPIO_DBG("%s: %s: line: %d", rtk_gpio_ctlr->chip.label, __func__, __LINE__);
+						RTK_GPIO_DBG("hw_irq = %d,  assertflg[0x%08llx] = %x", hw_irq, (u64)(&rtk_gpio_ctlr->gpio_isr_assert_enable_flag[GPIO_REG_OFST(hw_irq)]), rtk_gpio_ctlr->gpio_isr_assert_enable_flag[GPIO_REG_OFST(hw_irq)]);
+						if ((1<<GPIO_REG_BIT(hw_irq)) & (rtk_gpio_ctlr->gpio_isr_assert_enable_flag[GPIO_REG_OFST(hw_irq)])) {
+							RTK_GPIO_DBG("%s: %s:  line: %d", rtk_gpio_ctlr->chip.label, __func__, __LINE__);
 							generic_handle_irq(linux_irq);
 							irq_had_fired++;
 						}
 					} else {
-						pr_err("%s can not specified linux irq number for hwirq=%d .", __func__, hw_irq);
+						pr_err("%s: %s: can not specified linux irq number for hwirq=%d .",
+								rtk_gpio_ctlr->chip.label, __func__, hw_irq);
 					}
 				}
 				i++;
 				status >>= 1;
-				RTK_GPIO_DBG("[%s] line: %d", __func__, __LINE__);
+				RTK_GPIO_DBG("%s: %s: line: %d", rtk_gpio_ctlr->chip.label, __func__, __LINE__);
 			}
 			gpioNr += 31;
-			RTK_GPIO_DBG("[%s] line: %d", __func__, __LINE__);
+			RTK_GPIO_DBG("%s: %s: line: %d", rtk_gpio_ctlr->chip.label, __func__, __LINE__);
 		}
 	}
 
-
-	RTK_GPIO_DBG("[%s] irq_had_fired = %d", __func__, irq_had_fired);
-	writel(event, p_rtk_gpio_ctl->reg_isr);
+	RTK_GPIO_DBG("%s: %s: irq_had_fired = %d", rtk_gpio_ctlr->chip.label, __func__, irq_had_fired);
+	writel(event, rtk_gpio_ctlr->reg_isr);
 	if (!irq_had_fired) {
-		RTK_GPIO_DBG("%s gpio irq(hwirq=%d) has triggered but no dispatch", __func__, hw_irq);
+		RTK_GPIO_DBG("%s: %s: gpio irq(hwirq=%d) has triggered but no dispatch", rtk_gpio_ctlr->chip.label, __func__, hw_irq);
 		RTK_GPIO_DBG("to user handler (12345678 mean something Wrong)");
 	}
-	return;
 
+	return;
 }
 
-static __maybe_unused int
-	mux_irq_domain_xlate(struct irq_domain *d,
+static __maybe_unused int mux_irq_domain_xlate(struct irq_domain *d,
 		struct device_node *controller, const u32 *intspec, u32 intsize,
 		unsigned long *out_hwirq, u32 *out_type)
 {
@@ -419,21 +335,20 @@ static __maybe_unused int
 	return 0;
 }
 
-
 static int mux_irq_domain_map(struct irq_domain *d, u32 irq, irq_hw_number_t hw)
 {
-	struct rtk_gpio_controller *p_rtk_gpio_ctl = d->host_data;
+	struct rtk_gpio_controller *rtk_gpio_ctlr = d->host_data;
 
-	RTK_GPIO_DBG("[%s] irq=%d , irq_hw_number=%d", __func__, irq, (u32)hw);
-
-	if (!p_rtk_gpio_ctl) {
-		RTK_GPIO_DBG("[%s] p_rtk_gpio_ctl is NULL", __func__);
+	if (!rtk_gpio_ctlr) {
+		RTK_GPIO_DBG("[%s] rtk_gpio_ctlr is NULL", __func__);
 		return -EINVAL;
 	}
 
-	irq_set_chip(irq, &p_rtk_gpio_ctl->gp_irq_chip);
-	irq_set_chip_data(irq, (__force void *)p_rtk_gpio_ctl);
-	irq_set_handler_data(irq, p_rtk_gpio_ctl);
+	RTK_GPIO_DBG("%s: %s: irq=%d , irq_hw_number=%d", rtk_gpio_ctlr->chip->label, __func__, irq, (u32)hw);
+
+	irq_set_chip(irq, &rtk_gpio_ctlr->gp_irq_chip);
+	irq_set_chip_data(irq, (__force void *)rtk_gpio_ctlr);
+	irq_set_handler_data(irq, rtk_gpio_ctlr);
 	irq_set_handler(irq, handle_simple_irq);
 	//set_irq_flags(irq, IRQF_VALID);
 
@@ -441,278 +356,298 @@ static int mux_irq_domain_map(struct irq_domain *d, u32 irq, irq_hw_number_t hw)
 }
 
 static const struct irq_domain_ops mux_irq_domain_ops = {
-	.xlate = mux_irq_domain_xlate,
-	.map = mux_irq_domain_map,
+	.xlate	= mux_irq_domain_xlate,
+	.map	= mux_irq_domain_map,
 };
 
 static int rtk_gpio_irq_setup(struct device_node *node,
-	struct rtk_gpio_controller *p_rtk_gpio_ctl,
-	const struct rtk_gpio_groups *p_rtk_gpio_grp)
+		struct rtk_gpio_controller *rtk_gpio_ctlr,
+		const struct rtk_gpio_controller_reggrp *rtk_gpio_reggrp_cfg)
 {
 	unsigned int bank_deassert_irq, bank_assert_irq;
 
-	RTK_GPIO_DBG("[%s]", __func__);
+	RTK_GPIO_DBG("%s: %s: setup GPIO IRQ controller", rtk_gpio_ctlr->chip.label, __func__);
 
-	p_rtk_gpio_ctl->gp_irq_chip.name = node->name;
-	p_rtk_gpio_ctl->gp_irq_chip.irq_enable = gpio_irq_enable;
-	p_rtk_gpio_ctl->gp_irq_chip.irq_disable = gpio_irq_disable;
-	p_rtk_gpio_ctl->gp_irq_chip.irq_set_type = gpio_irq_type;
-	p_rtk_gpio_ctl->gp_irq_chip.flags = IRQCHIP_SET_TYPE_MASKED;
+	rtk_gpio_ctlr->gp_irq_chip.name			= node->name;
+	rtk_gpio_ctlr->gp_irq_chip.flags		= IRQCHIP_SET_TYPE_MASKED;
+	rtk_gpio_ctlr->gp_irq_chip.irq_disable		= gpio_irq_disable;
+	rtk_gpio_ctlr->gp_irq_chip.irq_enable		= gpio_irq_enable;
+	rtk_gpio_ctlr->gp_irq_chip.irq_set_type		= gpio_irq_type;
 
 	bank_assert_irq = irq_of_parse_and_map(node, 0);
 	if (!bank_assert_irq) {
-		pr_alert("[GPIO] Fail to parse of irq.\n");
+		pr_alert("%s: %s: failed to parse OF irq.\n", rtk_gpio_ctlr->chip.label, __func__);
 		return -ENXIO;
 	}
 
 	bank_deassert_irq = irq_of_parse_and_map(node, 1);
 	if (!bank_deassert_irq) {
-		pr_alert("[GPIO] Fail to parse of irq.\n");
+		pr_alert("%s: %s: failed to parse OF irq.\n", rtk_gpio_ctlr->chip.label, __func__);
 		return -ENXIO;
 	}
 
-	p_rtk_gpio_ctl->bank_assert_irq = bank_assert_irq;
-	p_rtk_gpio_ctl->bank_deassert_irq = bank_deassert_irq;
-	RTK_GPIO_DBG("[%s] bank_assert_irq=%d", __func__,
-			p_rtk_gpio_ctl->bank_assert_irq);
-	RTK_GPIO_DBG("[%s] bank_deassert_irq=%d", __func__,
-			p_rtk_gpio_ctl->bank_deassert_irq);
+	rtk_gpio_ctlr->bank_assert_irq			= bank_assert_irq;
+	rtk_gpio_ctlr->bank_deassert_irq		= bank_deassert_irq;
+	RTK_GPIO_DBG("%s: %s: bank_assert_irq=%d", rtk_gpio_ctlr->chip->label, __func__, rtk_gpio_ctlr->bank_assert_irq);
+	RTK_GPIO_DBG("%s: %s: bank_deassert_irq=%d", rtk_gpio_ctlr->chip->label, __func__, rtk_gpio_ctlr->bank_deassert_irq);
 
-	p_rtk_gpio_ctl->irq_mux_domain = irq_domain_add_simple(node,
-			p_rtk_gpio_ctl->chip.ngpio,
-			p_rtk_gpio_ctl->linux_irq_base,
-			&mux_irq_domain_ops, p_rtk_gpio_ctl);
+	rtk_gpio_ctlr->irq_mux_domain = irq_domain_add_simple(node,
+								rtk_gpio_ctlr->chip.ngpio,
+								rtk_gpio_ctlr->linux_irq_base,
+								&mux_irq_domain_ops, rtk_gpio_ctlr);
 
-	WARN(!p_rtk_gpio_ctl->irq_mux_domain, "IRQ domain init failed\n");
+	WARN(!rtk_gpio_ctlr->irq_mux_domain, "%s: %s: IRQ domain init failed\n", rtk_gpio_ctlr->chip.label, __func__);
 
-	irq_set_chained_handler(p_rtk_gpio_ctl->bank_deassert_irq,
-				(irq_flow_handler_t)gpio_irq_handler);
-	irq_set_handler_data(p_rtk_gpio_ctl->bank_deassert_irq, p_rtk_gpio_ctl);
+	irq_set_chained_handler(rtk_gpio_ctlr->bank_deassert_irq, (irq_flow_handler_t)gpio_irq_handler);
+	irq_set_handler_data(rtk_gpio_ctlr->bank_deassert_irq, rtk_gpio_ctlr);
 
-	irq_set_chained_handler(p_rtk_gpio_ctl->bank_assert_irq,
-				(irq_flow_handler_t)gpio_irq_handler);
-	irq_set_handler_data(p_rtk_gpio_ctl->bank_assert_irq, p_rtk_gpio_ctl);
+	irq_set_chained_handler(rtk_gpio_ctlr->bank_assert_irq, (irq_flow_handler_t)gpio_irq_handler);
+	irq_set_handler_data(rtk_gpio_ctlr->bank_assert_irq, rtk_gpio_ctlr);
+
 	return 0;
 }
 
+
+// GPIO functions
+////////////////////////////////////////////////////////////////////////////////
 static inline int __rtk_gpio_direction(struct gpio_chip *chip,
-	unsigned int offset, bool out)
+		unsigned int offset, bool out)
 {
-	u32 dir_offset;
-	struct rtk_gpio_controller *p_rtk_gpio_ctl = chip2controller(chip);
+	struct rtk_gpio_controller *rtk_gpio_ctlr = gpiochip2rtkcntlr(chip);
 	unsigned long flags;
-	u32 temp;
 	u32 mask = 1 << (offset % 32);
+	u32 dir_offset;
+	u32 temp;
 
-	RTK_GPIO_DBG("[%s] offset(%u) out(%u)", __func__, offset, out);
+	RTK_GPIO_DBG("%s: %s: offset(%u) out(%u)", chip->label, __func__, offset, out);
 
-	dir_offset = gpio_get_reg_offset(p_rtk_gpio_ctl->group_index,
-					GP_REG_DIR, offset);
+	/* Get register */
+	dir_offset = gpio_get_reg_offset(rtk_gpio_ctlr, RTK_GPIO_REG_DIR, offset);
 
-	spin_lock_irqsave(&p_rtk_gpio_ctl->lock, flags);
-	temp = __raw_readl((p_rtk_gpio_ctl->gpio_regs_base) + dir_offset);
+	spin_lock_irqsave(&rtk_gpio_ctlr->lock, flags);
+	temp = __raw_readl((rtk_gpio_ctlr->gpio_regs_base) + dir_offset);
 	if (out)
 		temp |= mask;
 	else
 		temp &= ~mask;
-
-	__raw_writel(temp, (p_rtk_gpio_ctl->gpio_regs_base) + dir_offset);
-	RTK_GPIO_DBG("[%s] offset(%u)  addr(0x%08llx)  temp(0x%08x)",
-			__func__, offset,
-			(u64)((p_rtk_gpio_ctl->gpio_regs_base) + dir_offset),
+	__raw_writel(temp, (rtk_gpio_ctlr->gpio_regs_base) + dir_offset);
+	RTK_GPIO_DBG("%s: %s: offset(%u)  addr(0x%08llx)  temp(0x%08x)",
+			chip->label, __func__, offset,
+			(u64) ((rtk_gpio_ctlr->gpio_regs_base) + dir_offset),
 			temp);
-	spin_unlock_irqrestore(&p_rtk_gpio_ctl->lock, flags);
+	spin_unlock_irqrestore(&rtk_gpio_ctlr->lock, flags);
 
 	return 0;
 }
 
-static int rtk_gpio_get(struct gpio_chip *chip, unsigned int offset)
+static int __rtk_gpio_set_debounce(struct gpio_chip *chip,
+		unsigned int offset, unsigned int debounce/*microsecond(us)*/)
 {
-	u32 dati_offset, dato_offset, dir_offset;
-	u32 temp, value;
-	u32 mask = 1 << (offset % 32);
-	struct rtk_gpio_controller *p_rtk_gpio_ctl = chip2controller(chip);
+	struct rtk_gpio_controller *rtk_gpio_ctlr = gpiochip2rtkcntlr(chip);
 
-	RTK_GPIO_DBG("[%s] offset(%u)", __func__, offset);
+	RTK_GPIO_DBG("%s: offset(%u) := debounce(%d)", chip->label, offset, debounce);
 
-	dir_offset = gpio_get_reg_offset(p_rtk_gpio_ctl->group_index,
-					GP_REG_DIR, offset);
-	temp = __raw_readl((p_rtk_gpio_ctl->gpio_regs_base) + dir_offset);
-	if (temp & mask) {  /*direction out*/
-		dato_offset = gpio_get_reg_offset(p_rtk_gpio_ctl->group_index,
-						GP_REG_DATO, offset);
-		value = ioread_reg_bit(((void *)p_rtk_gpio_ctl->gpio_regs_base +
-					dato_offset), GPIO_REG_BIT(offset));
-	} else {  /*direction in*/
-		dati_offset = gpio_get_reg_offset(p_rtk_gpio_ctl->group_index,
-						GP_REG_DATI, offset);
-		value = ioread_reg_bit(((void *)p_rtk_gpio_ctl->gpio_regs_base +
-					dati_offset), GPIO_REG_BIT(offset));
-	}
-
-	return value;
-}
-
-static void rtk_gpio_set(struct gpio_chip *chip, unsigned int offset, int value)
-{
-	u32 dato_offset;
-	struct rtk_gpio_controller *p_rtk_gpio_ctl = chip2controller(chip);
-
-	RTK_GPIO_DBG("[%s] offset(%u) value(%d)", __func__, offset, value);
-
-	dato_offset = gpio_get_reg_offset(p_rtk_gpio_ctl->group_index,
-					GP_REG_DATO, offset);
-
-	if (value)
-		iowrite_reg_bit(((void *)p_rtk_gpio_ctl->gpio_regs_base + dato_offset),
-				GPIO_REG_BIT(offset), 1);
-	else
-		iowrite_reg_bit(((void *)p_rtk_gpio_ctl->gpio_regs_base + dato_offset),
-				GPIO_REG_BIT(offset), 0);
-}
-
-static int rtk_gpio_direction_in(struct gpio_chip *chip, unsigned int offset)
-{
-	RTK_GPIO_DBG("[%s] offset(%u)", __func__, offset);
-
-	return __rtk_gpio_direction(chip, offset, GP_DIRIN);
-}
-
-static int rtk_gpio_direction_out(struct gpio_chip *chip,
-			unsigned int offset, int value)
-{
-	RTK_GPIO_DBG("[%s] offset(%u) value(%d)",
-			__func__, offset, value);
-
-	rtk_gpio_set(chip, offset, value);
-	return __rtk_gpio_direction(chip, offset, GP_DIROUT);
-}
-
-static int rtk_gpio_get_direction(struct gpio_chip *chip, unsigned int offset)
-{
-	u32 dir_offset;
-	u32 temp, dir;
-	u32 mask = 1 << (offset % 32);
-	struct rtk_gpio_controller *p_rtk_gpio_ctl = chip2controller(chip);
-
-	RTK_GPIO_DBG("[%s] offset(%u)\n", __func__, offset);
-
-	dir_offset = gpio_get_reg_offset(p_rtk_gpio_ctl->group_index, GP_REG_DIR, offset);
-	temp = __raw_readl((p_rtk_gpio_ctl->gpio_regs_base) + dir_offset);
-	dir = (temp & mask) ? 0 : 1;
-
-	return dir;
-}
-
-
-static int rtk_gpio_setdeb(struct gpio_chip *chip,
-	unsigned int offset, unsigned int debounce/*microsecond(us)*/)
-{
-	struct rtk_gpio_controller *p_rtk_gpio_ctl = chip2controller(chip);
-
-	RTK_GPIO_DBG("[%s] offset(%u) debounce(%d)",
-			__func__, offset, debounce);
-
-	if (debounce >= 30*1000) {//30ms
+	if (debounce >= 30*1000) {			// 30ms
 		debounce = RTK_GPIO_DEBOUNCE_30ms;
-	} else if (debounce >= 20*1000) {//20ms
+	} else if (debounce >= 20*1000) {		// 20ms
 		debounce = RTK_GPIO_DEBOUNCE_20ms;
-	} else if (debounce >= 10*1000) {//10ms
+	} else if (debounce >= 10*1000) {		// 10ms
 		debounce = RTK_GPIO_DEBOUNCE_10ms;
-	} else if (debounce >= 1000) {// 1ms
+	} else if (debounce >= 1000) {			// 1ms
 		debounce = RTK_GPIO_DEBOUNCE_1ms;
-	} else if (debounce >= 100) {// 100us
+	} else if (debounce >= 100) {			// 100us
 		debounce = RTK_GPIO_DEBOUNCE_100us;
 	} else {
 		debounce = RTK_GPIO_DEBOUNCE_10us;
 	}
 
-	if (strcmp("rtk_misc_gpio", chip->label) == 0) {
-		writel((0x8 | debounce) << ((offset >> 4) * 4),
-			((void *)p_rtk_gpio_ctl->reg_deb));
+	if (rtk_gpio_ctlr->gpio_ctlrtype == RTK_GPIO_CTLR_MISC) {
+		writel((0x8 | debounce) << ((offset >> 4) * 4), ((void *)rtk_gpio_ctlr->reg_deb));
 		return 0;
-	} else if (strcmp("rtk_iso_gpio", chip->label) == 0) {
-		writel((0x8 | debounce),
-			((void *)p_rtk_gpio_ctl->reg_deb));
+	} else if (rtk_gpio_ctlr->gpio_ctlrtype == RTK_GPIO_CTLR_ISO) {
+		writel((0x8 | debounce), ((void *)rtk_gpio_ctlr->reg_deb));
 		return 0;
 	}
-	RTK_GPIO_DBG("[%s] Fail", __func__);
+
+	pr_err("%s: failed to set debounce:  offset(%u) := debounce(%u)\n", chip->label, offset, debounce);
 	return -EINVAL;
 }
 
-static int rtk_gpio_request(struct gpio_chip *chip, unsigned int offset)
+static void __rtk_gpio_set_output(struct gpio_chip *chip, unsigned int offset, int value)
 {
-	RTK_GPIO_DBG("[%s] offset(%u)", __func__, offset);
+	struct rtk_gpio_controller *rtk_gpio_ctlr = gpiochip2rtkcntlr(chip);
+	u32 dato_offset;
 
-	return pinctrl_gpio_request(chip, offset);
+	RTK_GPIO_DBG("%s: %s: offset(%u) <- value(%d)", chip->label, __func__, offset, value);
+
+	dato_offset = gpio_get_reg_offset(rtk_gpio_ctlr, RTK_GPIO_REG_DATO, offset);
+	if (value) {
+		iowrite_reg_bit(((void *)rtk_gpio_ctlr->gpio_regs_base + dato_offset), GPIO_REG_BIT(offset), 1);
+	} else {
+		iowrite_reg_bit(((void *)rtk_gpio_ctlr->gpio_regs_base + dato_offset), GPIO_REG_BIT(offset), 0);
+	}
+}
+
+static int rtk_gpio_direction_in(struct gpio_chip *chip, unsigned int offset)
+{
+	RTK_GPIO_DBG("%s: %s: offset(%u)", chip->label, __func__, offset);
+
+	return __rtk_gpio_direction(chip, offset, RTK_GPIO_DIR_IN);
+}
+
+static int rtk_gpio_direction_out(struct gpio_chip *chip,
+		unsigned int offset, int value)
+{
+	RTK_GPIO_DBG("%s: %s: offset(%u) value(%d)", chip->label, __func__, offset, value);
+
+	__rtk_gpio_set_output(chip, offset, value);
+	return __rtk_gpio_direction(chip, offset, RTK_GPIO_DIR_OUT);
 }
 
 static void rtk_gpio_free(struct gpio_chip *chip, unsigned int offset)
 {
-	RTK_GPIO_DBG("[%s] offset(%u)", __func__, offset);
+	RTK_GPIO_DBG("%s: %s: offset(%u)", chip->label, __func__, offset);
 
 	pinctrl_gpio_free(chip, offset);
 }
 
-static int rtk_gpio_to_irq(struct gpio_chip *chip, unsigned int offset)
+static int rtk_gpio_get(struct gpio_chip *chip, unsigned int offset)
 {
-	struct rtk_gpio_controller *p_rtk_gpio_ctl = chip2controller(chip);
-	u32 linux_irq = 0;
+	struct rtk_gpio_controller *rtk_gpio_ctlr = gpiochip2rtkcntlr(chip);
+	u32 dati_offset, dato_offset, dir_offset;
+	u32 mask = 1 << (offset % 32);
+	u32 temp, value;
 
-	linux_irq = irq_create_mapping(p_rtk_gpio_ctl->irq_mux_domain, offset);
-	RTK_GPIO_DBG("[%s] offset(%u) linux_irq(%u)",
-			__func__, offset, linux_irq);
+	RTK_GPIO_DBG("%s: %s: offset(%u)", chip->label, __func__, offset);
 
-	if (!linux_irq) {
-		pr_err("%s can not specified linux irq number for hwirq=%d .\n",
-			__func__, offset);
-		return -EINVAL;
+	dir_offset = gpio_get_reg_offset(rtk_gpio_ctlr, RTK_GPIO_REG_DIR, offset);
+	temp = __raw_readl((rtk_gpio_ctlr->gpio_regs_base) + dir_offset);
+	/* Check signal direction */
+	if (temp & mask) {
+		/* Direction: out */
+		dato_offset = gpio_get_reg_offset(rtk_gpio_ctlr, RTK_GPIO_REG_DATO, offset);
+		value = ioread_reg_bit(((void *)rtk_gpio_ctlr->gpio_regs_base + dato_offset), GPIO_REG_BIT(offset));
+	} else {  
+		/* Direction: in */
+		dati_offset = gpio_get_reg_offset(rtk_gpio_ctlr, RTK_GPIO_REG_DATI, offset);
+		value = ioread_reg_bit(((void *)rtk_gpio_ctlr->gpio_regs_base + dati_offset), GPIO_REG_BIT(offset));
 	}
-	return linux_irq;
+
+	return value;
 }
 
-static int rtk_gpio_xlate(struct gpio_chip *gc,
-	const struct of_phandle_args *gpiospec, u32 *flags)
+static int rtk_gpio_get_direction(struct gpio_chip *chip, unsigned int offset)
+{
+	struct rtk_gpio_controller *rtk_gpio_ctlr = gpiochip2rtkcntlr(chip);
+	u32 mask = 1 << (offset % 32);
+	u32 dir_offset;
+	u32 temp, dir;
+
+	RTK_GPIO_DBG("%s: %s: offset(%u)\n", chip->label, __func__, offset);
+
+	dir_offset = gpio_get_reg_offset(rtk_gpio_ctlr, RTK_GPIO_REG_DIR, offset);
+	temp = __raw_readl((rtk_gpio_ctlr->gpio_regs_base) + dir_offset);
+	dir = (temp & mask) ? 0 : 1;
+
+	return dir;
+}
+
+static int rtk_gpio_of_xlate(struct gpio_chip *chip,
+		const struct of_phandle_args *gpiospec, u32 *flags)
 {
 	u32 pin;
 
-	RTK_GPIO_DBG("[%s] base(%d), args[0]=%d",
-			__func__, gc->base, gpiospec->args[0]);
+	RTK_GPIO_DBG("%s: %s: base(%d), args[0]=%d", chip->label, __func__, chip->base, gpiospec->args[0]);
 
-	if (WARN_ON(gc->of_gpio_n_cells < 1))
+	/* Check that there are the right number of arguments */
+	if (WARN_ON(chip->of_gpio_n_cells < 1))
+		return -EINVAL;
+	if (WARN_ON(gpiospec->args_count < chip->of_gpio_n_cells))
+		return -EINVAL;
+	if (gpiospec->args[0] > chip->ngpio)
 		return -EINVAL;
 
-	if (WARN_ON(gpiospec->args_count < gc->of_gpio_n_cells))
-		return -EINVAL;
-
-	if (gpiospec->args[0] > gc->ngpio)
-		return -EINVAL;
-
+	/* Get pin number */
 	pin = gpiospec->args[0];
 
-	if (gpiospec->args[1] == GP_DIRIN) {	//gpio direction input
-		if (rtk_gpio_direction_in(gc, pin))
-			pr_err("gpio_xlate: failed to set pin direction in\n");
+	/* Check GPIO pin direction */
+	if (gpiospec->args[1] == RTK_GPIO_DIR_IN) {
+		/* GPIO: input */
+		if (rtk_gpio_direction_in(chip, pin)) {
+			pr_err("%s: %s: failed to set pin direction: in[%u]\n", chip->label, __func__, pin);
+			return -EINVAL;
+		}
 
-		if (flags)//low active flag
+		if (flags) {
+			/* low active flag */
 			*flags = gpiospec->args[2];
+		}
 	} else {
-		if (gpiospec->args[2] == GP_LOW) {
-			/*gpio direction output low*/
-			if (rtk_gpio_direction_out(gc, pin, GP_LOW))
-				pr_err("gpio_xlate: failed to set pin direction out\n");
-		} else if (gpiospec->args[2] == GP_HIGH) {
-			/*gpio direction output high*/
-			if (rtk_gpio_direction_out(gc, pin, GP_HIGH))
-				pr_err("gpio_xlate: failed to set pin direction out\n");
+		/* GPIO: output */
+		if (gpiospec->args[2] == RTK_GPIO_OUT_LOW) {
+			/* GPIO direction, output low*/
+			if (rtk_gpio_direction_out(chip, pin, RTK_GPIO_OUT_LOW))
+				pr_err("%s: %s: failed to set pin direction: out[%u]\n", chip->label, __func__, pin);
+		} else if (gpiospec->args[2] == RTK_GPIO_OUT_HIGH) {
+			/* GPIO direction, output high */
+			if (rtk_gpio_direction_out(chip, pin, RTK_GPIO_OUT_HIGH))
+				pr_err("%s: %s: failed to set pin direction: out[%u]\n", chip->label, __func__, pin);
 		} else {
-			pr_err("gpio_xlate: failed to set pin direction out\n");
+			pr_err("%s: %s: failed to set pin direction out[%u]\n", chip->label, __func__, pin);
+			return -EINVAL;
 		}
 	}
 
 	return gpiospec->args[0];
 }
 
+static int rtk_gpio_request(struct gpio_chip *chip, unsigned int offset)
+{
+	RTK_GPIO_DBG("%s: %s: offset(%u)", chip->label, __func__, offset);
+
+	return pinctrl_gpio_request(chip, offset);
+}
+
+static int rtk_gpio_set_config(struct gpio_chip *chip, unsigned offset, unsigned long config)
+{
+	u32 debounce;
+	int ret = -ENOTSUPP;
+
+	switch (pinconf_to_config_param(config)) {
+	case PIN_CONFIG_BIAS_DISABLE:
+	case PIN_CONFIG_BIAS_PULL_UP:
+	case PIN_CONFIG_BIAS_PULL_DOWN:
+		ret = gpiochip_generic_config(chip, offset, config);
+		break;
+	case PIN_CONFIG_INPUT_DEBOUNCE:
+		debounce = pinconf_to_config_argument(config);
+		ret = __rtk_gpio_set_debounce(chip, offset, debounce);
+		break;
+	default:
+		break;
+	}
+
+	return ret;
+}
+
+static int rtk_gpio_to_irq(struct gpio_chip *chip, unsigned int offset)
+{
+	struct rtk_gpio_controller *rtk_gpio_ctlr = gpiochip2rtkcntlr(chip);
+	u32 linux_irq = 0;
+
+	linux_irq = irq_create_mapping(rtk_gpio_ctlr->irq_mux_domain, offset);
+	RTK_GPIO_DBG("%s: %s: offset(%u) => linux_irq(%u)", chip->label, __func__, offset, linux_irq);
+
+	if (!linux_irq) {
+		pr_err("%s: can not find specified Linux IRQ number for hwirq=%d .\n", chip->label, offset);
+		return -EINVAL;
+	}
+	return linux_irq;
+}
+
+
+// Module initialisation
+////////////////////////////////////////////////////////////////////////////////
 //static void set_default_gpio(struct device_node *node)
 //{
 //	int num_gpios, n;
@@ -744,162 +679,142 @@ static int rtk_gpio_xlate(struct gpio_chip *gc,
 //	}
 //}
 
-static int rtk_gpio_set_config(struct gpio_chip *chip, unsigned offset, unsigned long config)
-{
-	u32 debounce;
-	int ret = -ENOTSUPP;
-
-	switch (pinconf_to_config_param(config)) {
-	case PIN_CONFIG_BIAS_DISABLE:
-	case PIN_CONFIG_BIAS_PULL_UP:
-	case PIN_CONFIG_BIAS_PULL_DOWN:
-		ret = gpiochip_generic_config(chip, offset, config);
-		break;
-	case PIN_CONFIG_INPUT_DEBOUNCE:
-		debounce = pinconf_to_config_argument(config);
-		ret = rtk_gpio_setdeb(chip, offset, debounce);
-		break;
-	default:
-		break;
-	}
-
-	return ret;
-}
-
-static const struct of_device_id rtk_gpio_of_match[] = {
-	{.compatible = "realtek,rtk-misc-gpio-irq-mux",},
-	{.compatible = "realtek,rtk-iso-gpio-irq-mux",},
-	{ /* Sentinel */ },
-};
-
 static int rtk_gpio_probe(struct platform_device *pdev)
 {
-	int i;
+	const struct rtk_gpio_controller_reggrp *rtk_gpio_reggrp_cfg = NULL;
+	struct rtk_gpio_controller *rtk_gpio_ctlr;
+	struct device_node *node = NULL;
 	void __iomem *irq_regs_base;
 	void __iomem *gpio_regs_base;
-	struct rtk_gpio_controller *p_rtk_gpio_ctl;
-	const struct rtk_gpio_groups *p_rtk_gpio_grp = NULL;
 	u32 gpio_numbers;
 	u32 gpio_base;
-	struct device_node *node = NULL;
+//	int i;
 
-	pr_info("[%s] initialising GPIO controller\n", DEV_NAME);
-
+	/* Get devicetree data */
 	node = pdev->dev.of_node;
 	if (!node) {
-		pr_err("rtk gpio: failed to allocate device structure.\n");
+		pr_err("gpio-rtd129x: failed to retrieve OF node!\n");
 		return -ENODEV;
 	}
 
-	RTK_GPIO_DBG("[%s] node name = [%s]", __func__, node->name);
+	/* Get GPIO controller register group configuration */
+	rtk_gpio_reggrp_cfg = device_get_match_data(&pdev->dev);
+	if (!rtk_gpio_reggrp_cfg) {
+		pr_err("gpio-rtd129x: failed to retrieve controller register group configuration for: %s\n", node->name);
+		return -EINVAL;
+	}
+	pr_info("[%s] initialising GPIO controller\n", rtk_gpio_reggrp_cfg->gpio_ctlrname);
 
-	p_rtk_gpio_ctl =
-		kzalloc(sizeof(struct rtk_gpio_controller), GFP_KERNEL);
-	if (!p_rtk_gpio_ctl) {
-		pr_err("rtk gpio: failed to allocate device structure.\n");
+	/* Allocate controller structure */
+	rtk_gpio_ctlr = devm_kzalloc(&pdev->dev, sizeof(struct rtk_gpio_controller), GFP_KERNEL);
+	if (!rtk_gpio_ctlr) {
+		pr_err("%s: failed to allocate controller structure.\n", rtk_gpio_reggrp_cfg->gpio_ctlrname);
 		return -ENOMEM;
 	}
-	memset(p_rtk_gpio_ctl, 0, sizeof(struct rtk_gpio_groups));
+	/* FixMe: Totally bizarre, clearing memory which is already cleared to the wrong size */
+	//memset(rtk_gpio_ctlr, 0, sizeof(struct rtk_gpio_controller_reggrp));
 
+	/* Get GPIO controller range */
+	/* FixMe: can't this be set in the register group config */
 	if (of_property_read_u32_array(node, "Realtek,gpio_numbers",
 		&gpio_numbers, 1)) {
-		pr_err("Don't know gpio group number.\n");
+		pr_err("%s: Don't know GPIO range.\n", rtk_gpio_reggrp_cfg->gpio_ctlrname);
 		return -EINVAL;
 	}
-
+	/* FixMe: depricated, GPIO base shouldn't be hard wired */
 	if (of_property_read_u32_index(node, "Realtek,gpio_base",
 		0, &gpio_base)) {
-		pr_err("Don't know gpio group number.\n");
+		pr_err("%s: Don't know GPIO base.\n", rtk_gpio_reggrp_cfg->gpio_ctlrname);
 		return -EINVAL;
 	}
 
-	for (i = 0; i < rtk_gpio_ngroups; i++) {
-		if (strcmp(rtk_gpio_grps_array[i].group_name, node->name) == 0)
-			p_rtk_gpio_grp = &rtk_gpio_grps_array[i];
-	}
+	/* Configure GPIO controller */
+	rtk_gpio_ctlr->chip.base		= gpio_base;
+	rtk_gpio_ctlr->chip.label		= rtk_gpio_reggrp_cfg->gpio_ctlrname;
+	rtk_gpio_ctlr->chip.ngpio		= gpio_numbers;
+	rtk_gpio_ctlr->chip.of_gpio_n_cells	= 3;				/* Must match #gpio-cells = <> in DTB */
+	rtk_gpio_ctlr->chip.parent		= &pdev->dev;
+	/* GPIO functions */
+	rtk_gpio_ctlr->chip.direction_input	= rtk_gpio_direction_in;
+	rtk_gpio_ctlr->chip.direction_output	= rtk_gpio_direction_out;
+	rtk_gpio_ctlr->chip.free		= rtk_gpio_free;
+	rtk_gpio_ctlr->chip.get			= rtk_gpio_get;
+	rtk_gpio_ctlr->chip.get_direction	= rtk_gpio_get_direction;
+	rtk_gpio_ctlr->chip.of_xlate		= rtk_gpio_of_xlate;
+	rtk_gpio_ctlr->chip.request		= rtk_gpio_request;
+	rtk_gpio_ctlr->chip.set			= __rtk_gpio_set_output;
+	rtk_gpio_ctlr->chip.set_config		= rtk_gpio_set_config;
+	rtk_gpio_ctlr->chip.to_irq		= rtk_gpio_to_irq;
 
-	if (!p_rtk_gpio_grp) {
-		pr_err("Don't know gpio group name.\n");
-		return -EINVAL;
-	}
+	/* Initialise spinlock */
+	spin_lock_init(&rtk_gpio_ctlr->lock);
 
-	p_rtk_gpio_ctl->chip.label = node->name;
-	p_rtk_gpio_ctl->chip.parent = &pdev->dev;
-	p_rtk_gpio_ctl->chip.request = rtk_gpio_request;
-	p_rtk_gpio_ctl->chip.free = rtk_gpio_free;
-	p_rtk_gpio_ctl->chip.direction_input = rtk_gpio_direction_in;
-	p_rtk_gpio_ctl->chip.get = rtk_gpio_get;
-	p_rtk_gpio_ctl->chip.get_direction= rtk_gpio_get_direction;
-	p_rtk_gpio_ctl->chip.direction_output = rtk_gpio_direction_out;
-	p_rtk_gpio_ctl->chip.set = rtk_gpio_set;
-	p_rtk_gpio_ctl->chip.set_config = rtk_gpio_set_config;
-	p_rtk_gpio_ctl->chip.to_irq = rtk_gpio_to_irq;
-	p_rtk_gpio_ctl->chip.base = gpio_base;
-	p_rtk_gpio_ctl->chip.ngpio = gpio_numbers;
-	/*must be the same with     #gpio-cells = <> in dtb*/
-	p_rtk_gpio_ctl->chip.of_gpio_n_cells = 3;
-	p_rtk_gpio_ctl->chip.of_xlate = rtk_gpio_xlate;
-
-	spin_lock_init(&p_rtk_gpio_ctl->lock);
-
+	/* Get GPIO IRQ controller base address */
 	irq_regs_base = of_iomap(node, 0);
 	if (!irq_regs_base) {
-		pr_err("unable to map irq_regs_base registers\n");
+		pr_err("%s: unable to map irq_regs_base registers\n", rtk_gpio_reggrp_cfg->gpio_ctlrname);
 		return -EINVAL;
 	}
-
+	/* Get GPIO controller base address */
 	gpio_regs_base = of_iomap(node, 1);
 	if (!gpio_regs_base) {
-		pr_err("unable to map gpio_regs_base registers\n");
+		pr_err("%s: unable to map gpio_regs_base registers\n", rtk_gpio_reggrp_cfg->gpio_ctlrname);
 		return -EINVAL;
 	}
 
-	p_rtk_gpio_ctl->gpio_isr_deassert_int =
-				p_rtk_gpio_grp->gpio_isr_deassert_int;
-	p_rtk_gpio_ctl->gpio_isr_assert_int =
-				p_rtk_gpio_grp->gpio_isr_assert_int;
-	p_rtk_gpio_ctl->linux_irq_base = p_rtk_gpio_grp->linux_irq_base;
-
-	p_rtk_gpio_ctl->group_index = p_rtk_gpio_grp->group_index;
-	p_rtk_gpio_ctl->irq_regs_base = (void __iomem *)irq_regs_base;
-	p_rtk_gpio_ctl->gpio_regs_base = (void __iomem *)gpio_regs_base;
-	p_rtk_gpio_ctl->reg_isr = (void __iomem *)irq_regs_base +
-					p_rtk_gpio_grp->reg_isr_off;
-	p_rtk_gpio_ctl->reg_deb = (void __iomem *)gpio_regs_base +
-					p_rtk_gpio_grp->reg_deb_off;
-
-	if (gpiochip_add_data(&p_rtk_gpio_ctl->chip, NULL))
-		pr_info("[%s]  %s  line: %d\n", __FILE__, __func__, __LINE__);
+	/* Configure GPIO IRQ controller */
+	rtk_gpio_ctlr->gpio_isr_deassert_int	= rtk_gpio_reggrp_cfg->gpio_isr_deassert_int;
+	rtk_gpio_ctlr->gpio_isr_assert_int	= rtk_gpio_reggrp_cfg->gpio_isr_assert_int;
+	rtk_gpio_ctlr->linux_irq_base		= rtk_gpio_reggrp_cfg->linux_irq_base;
 
 
-	rtk_gpio_irq_setup(node, p_rtk_gpio_ctl, p_rtk_gpio_grp);
+	rtk_gpio_ctlr->gpio_ctlr_reggrp		= rtk_gpio_reggrp_cfg;
+	rtk_gpio_ctlr->gpio_ctlrtype		= rtk_gpio_reggrp_cfg->gpio_ctlrtype;
+	rtk_gpio_ctlr->group_index		= rtk_gpio_reggrp_cfg->group_index;
+	rtk_gpio_ctlr->irq_regs_base		= (void __iomem *) irq_regs_base;
+	rtk_gpio_ctlr->gpio_regs_base		= (void __iomem *) gpio_regs_base;
+	rtk_gpio_ctlr->reg_isr			= (void __iomem *) irq_regs_base + rtk_gpio_reggrp_cfg->reg_isr_off;
+	rtk_gpio_ctlr->reg_deb			= (void __iomem *) gpio_regs_base + rtk_gpio_reggrp_cfg->gpio_dbnc_offset;
 
-	platform_set_drvdata(pdev, p_rtk_gpio_ctl);
+	/* Register GPIO controller */
+	if (gpiochip_add_data(&rtk_gpio_ctlr->chip, NULL)) {
+		pr_err("%s: failed to register GPIO controller!\n", rtk_gpio_reggrp_cfg->gpio_ctlrname);
+		return -EINVAL;
+	}
 
-	/* Initial default gpios */
+	/* Register GPIO IRQ controller */
+	rtk_gpio_irq_setup(node, rtk_gpio_ctlr, rtk_gpio_reggrp_cfg);
+
+	/* Save controller struct */ 
+	platform_set_drvdata(pdev, rtk_gpio_ctlr);
+
+	/* Initial default GPIOs */
 //	set_default_gpio(node);
 
 	return 0;
 }
 
+
+// Power management
+////////////////////////////////////////////////////////////////////////////////
 //static int rtk_gpio_suspend(struct platform_device *pdev, pm_message_t state)
 //{
-//	struct rtk_gpio_controller *p_rtk_gpio_ctl;
+//	struct rtk_gpio_controller *rtk_gpio_ctlr;
 //
-//	p_rtk_gpio_ctl = platform_get_drvdata(pdev);
+//	rtk_gpio_ctlr = platform_get_drvdata(pdev);
 //
 //#ifdef CONFIG_RTK_XEN_SUPPORT
 //	if (xen_domain() && !xen_initial_domain()) {
-//		printk(KERN_INFO "[GPIO] skip %s in DomU, label(%s)\n", __func__, p_rtk_gpio_ctl->chip.label);
+//		printk(KERN_INFO "[GPIO] skip %s in DomU, label(%s)\n", __func__, rtk_gpio_ctlr->chip.label);
 //		return 0;
 //	}
 //#endif
 //
 //	pr_info("[GPIO] Enter %s, label(%s)\n",
-//		__func__, p_rtk_gpio_ctl->chip.label);
+//		__func__, rtk_gpio_ctlr->chip.label);
 //
-//	disable_irq(p_rtk_gpio_ctl->bank_assert_irq);
-//	disable_irq(p_rtk_gpio_ctl->bank_deassert_irq);
+//	disable_irq(rtk_gpio_ctlr->bank_assert_irq);
+//	disable_irq(rtk_gpio_ctlr->bank_deassert_irq);
 //
 //	pr_info("[GPIO] Exit %s\n", __func__);
 //
@@ -908,7 +823,7 @@ static int rtk_gpio_probe(struct platform_device *pdev)
 
 //static int rtk_gpio_resume(struct platform_device *pdev)
 //{
-//	struct rtk_gpio_controller *p_rtk_gpio_ctl;
+//	struct rtk_gpio_controller *rtk_gpio_ctlr;
 //	struct device_node *node = pdev->dev.of_node;
 //
 //	if (!node) {
@@ -916,28 +831,35 @@ static int rtk_gpio_probe(struct platform_device *pdev)
 //		return -ENODEV;
 //	}
 //
-//	p_rtk_gpio_ctl = platform_get_drvdata(pdev);
+//	rtk_gpio_ctlr = platform_get_drvdata(pdev);
 //
 //#ifdef CONFIG_RTK_XEN_SUPPORT
 //	if (xen_domain() && !xen_initial_domain()) {
-//		printk(KERN_INFO "[GPIO] skip %s in DomU, label(%s)\n", __func__, p_rtk_gpio_ctl->chip.label);
+//		printk(KERN_INFO "[GPIO] skip %s in DomU, label(%s)\n", __func__, rtk_gpio_ctlr->chip.label);
 //		return 0;
 //	}
 //#endif
 //
 //	pr_info("[GPIO] Enter %s, label(%s)\n",
-//		__func__, p_rtk_gpio_ctl->chip.label);
+//		__func__, rtk_gpio_ctlr->chip.label);
 //
 //	/* Initial default gpios */
 //	set_default_gpio(node);
 //
-//	enable_irq(p_rtk_gpio_ctl->bank_assert_irq);
-//	enable_irq(p_rtk_gpio_ctl->bank_deassert_irq);
+//	enable_irq(rtk_gpio_ctlr->bank_assert_irq);
+//	enable_irq(rtk_gpio_ctlr->bank_deassert_irq);
 //
 //	pr_info("[GPIO] Exit %s\n", __func__);
 //
 //	return 0;
 //}
+
+
+static const struct of_device_id rtk_gpio_of_match[] = {
+	{ .compatible = "realtek,rtk-misc-gpio-irq-mux", .data = &rtk_gpio_controller_reggrp_misc },
+	{ .compatible = "realtek,rtk-iso-gpio-irq-mux", .data = &rtk_gpio_controller_reggrp_iso },
+	{ /* Sentinel */ },
+};
 
 static struct platform_driver rtk_gpio_driver = {
 	.driver = {
@@ -949,6 +871,7 @@ static struct platform_driver rtk_gpio_driver = {
 //	.suspend = rtk_gpio_suspend,
 //	.resume = rtk_gpio_resume,
 };
+
 
 MODULE_DEVICE_TABLE(of, rtk_gpio_of_match);
 module_platform_driver(rtk_gpio_driver);
