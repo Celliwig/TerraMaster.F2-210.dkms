@@ -1,5 +1,49 @@
-# TerraMaster.F2-210.dkms
-TerraMaster F2-210 DKMS modules
+# TerraMaster F2-210 DKMS Modules
+
+## Introduction
+This is an attempt to create a DKMS kernel module bundle to support the Realtek RTD129x SoC family, specifically for the TerraMaster F2-210 NAS device.
+Generally SoC support would be built into a kernel at compile time, however the RTD129x is not currently supported by mainline kernels, and my previous attempts at maintaining an up to date kernel failed due to lack of time / will keeping the kernel patched with the mainline.
+I am trying an unconventional approach of using an existing Linux distribution kernel (binary), and providing additional modules to produce a usable system.
+This is a work in progress, however I have managed to install an OS on the device, so is showing promise.
+
+Supported Linux distributions:
+| Distro. Name		 | Release      | Kernel Version  | Notes
+| ---------------- | ------------ | --------------- | ---------------------------------------------
+| Debian  	       | 13 (Trixie)  | 6.12            | 
+
+<b>Boilerplate:</br>
+This port has been created from the previously released BananaPi W2 U-boot / Linux source and experimentation only.</br>
+I have no access to the RTD129x reference manual, or any additional information on the F2-210.</br>
+While this functions on my device, I can not attest to it's suitability on any other system!!!</br>
+So, this is supplied entirely in good faith, with absolutely no warranty given or implied, so you use it at your own risk!!!</br></b>
+
+
+## Supported features
+| Feature              | Implemented           | Notes
+| -------------------- | --------------------- | ------------------------------------------------------------- 
+| Clock controller     | Partial		           | Only implemented CGC
+| GPIO controller      | Done			             |
+| HW RNG               | Done			             |
+| IRQ Mux              | Done                  |
+| Network		           | Done		               | Rewrote existing r8169 driver to use MMIO instead of PCI
+| Network PHY		       | Done		               |
+| PinCtrl controller   | Done			             |
+| Reset controller     | Done			             |
+| RTC                  | Done			             |
+| SATA controller      | N/A		               | Using standard driver
+| SATA PHY             | Done			             |
+| Serial               | Done                  | Created specific driver to handle IRQ muxing
+| USB			             | Partial		           | Requires original U-boot to initialise ports first (1)	 |
+| Watchdog             | Done			             |
+
+This has been developed in conjunction with a new U-Boot release, which provides several features including reboot (PSCI) support & secondary processors.
+Please see: https://github.com/Celliwig/TerraMaster.F2-210.u-boot
+
+
+## DTS
+Currently 2 DTS files are provided:
+* rtd-1296-tm-f2-210-basic.dts - Disables / remaps significant dependencies including the serial console (use for installation)
+* rtd-1296-tm-f2-210.dts - The main device DTS.
 
 
 ## Usage: DKMS
